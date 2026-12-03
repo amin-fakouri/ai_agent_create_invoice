@@ -6,6 +6,8 @@ from langchain.tools import tool
 from database.database import mydb, mycursor
 import mysql.connector
 import pymupdf
+import sqlglot
+from sqlglot import exp
 from datetime import datetime
 from pydantic import BaseModel, Field
 
@@ -38,9 +40,150 @@ class invoce_schema(BaseModel):
     phone_number: str = Field(description="Phone number user for create invoce.")
     p_name: str = Field(description="Product name.")
     number_of_product: int = Field(description="Number of product.")
+
+
+class delete_product_schema(BaseModel):
+    p_name: str = Field(description="The name of the product.")
+    
+    
+class find_invoice_schema(BaseModel):
+    phone_number: str = Field(description="Phone number user for find invoce.")
+    user_name: str = Field(description="User name user for find invoce.")
+    
+class edite_product_schema(BaseModel):
+    product_name: str | None = Field(default=None ,description="The name of the product.")
+    cat_name: str | None = Field(default=None ,description="The name of the product category.")
+    sub_name: str | None = Field(default=None ,description="The name of the product subcategory.")
+    p_price: int | None = Field(default=None ,description="The price of the product.")
+    p_code: str | None = Field(default=None ,description="The unique code assigned to the product.")
+    p_description: str | None = Field(default=None ,description="A detailed description of the product.")
+    number_of_product: int | None = Field(default=None ,description="Number of product.")
+    new_product_name: str | None = Field(default=None,description="The new name of the product, if the user wants to rename it."
+)
+    
+class text_to_sql_schema(BaseModel):
+    p_name: str | None = Field(default=None ,description="The name of the product.")
+    cat_name: str | None = Field(default=None ,description="The name of the product category.")
+    sub_name: str | None = Field(default=None ,description="The name of the product subcategory.")
+    p_price: int | None = Field(default=None ,description="The price of the product.")
+    p_code: str | None = Field(default=None ,description="The unique code assigned to the product.")
+    p_description: str | None = Field(default=None ,description="A detailed description of the product.")
+    number_of_product: int | None = Field(default=None, description="Number of product.")
+    new_product_name: str | None = Field(default=None, description="The new name of the product, if the user wants to rename it.")
+    command: str = Field(description="Get message user and convert to sql code.")
+
+
+
+def validate_sql(command):
+    try:
+        parsed = sqlglot.parse(command, read="mysql")
+
+        if len(parsed) != 1 or parsed[0] is None:
+            return False
+
+        if not isinstance(parsed[0], exp.Select):
+            return False
+
+        return True
+
+    except sqlglot.errors.ParseError:
+        return False
+
+
+import sqlglot
+from sqlglot import exp
+
+
+def validate_sql(command):
+    try:
+        parsed = sqlglot.parse(command, read="mysql")
+
+        if len(parsed) != 1 or parsed[0] is None:
+            return False
+
+        if not isinstance(parsed[0], exp.Select):
+            return False
+
+
+        allowed_tables = {"products", "invoice"}
+
+        tables = {
+            table.name.lower()
+            for table in parsed[0].find_all(exp.Table)
+        }
+
+        if not tables.issubset(allowed_tables):
+            return False
+
+        return True
+
+    except sqlglot.errors.ParseError:
+        return False
+
+
+# Text to SQL
+@tool("text_to_sql", description="Convert user questions to SQL and retrieve database information")
+def text_to_sql_tool(
+    command: str,
+):
+    """Convert database-related user questions into MySQL SELECT queries."""
+
+    try:
+        prompt = f"""You are a Text-to-SQL assistant connected to a MySQL database.
+
+        User request: {command}
+
+        Your task is to convert the user's request into a valid MySQL SELECT query.
+
+        Available tables and their fields:
+
+        Table: products
+        - p_name
+        - cat_name
+        - sub_name
+        - p_price
+        - p_description
+        - number_of_product
+
+        Table: invoice
+        - product_id
+        - user_name
+        - phone_number
+        - p_name
+        - p_price
+        - number_of_product_user
+        - status
+        - total_price
+
+        Rules:
+        1. Choose the most relevant table.
+        2. Use only the available tables and fields.
+        3. Generate valid MySQL SELECT queries only.
+        4. Do not invent table or column names.
+        5. Use JOIN when necessary.
+        6. Return only the SQL query.
+        7. Never generate INSERT, UPDATE, DELETE, DROP or other modification commands.
+        """
+
+        response = model.invoke(prompt)
+        sql = response.content.strip()
+
+        if validate_sql(sql):
+            mycursor.execute(sql)
+            result = mycursor.fetchall()
+            return result
+
+        return "Invalid or unauthorized SQL query"
+
+    except sqlglot.errors.ParseError:
+        return "Invalid SQL syntax"
+
+    except Exception as e:
+        return f"Database execution error: {str(e)}"
+
+            
     
 
-    
         
 
 # Too for create products
@@ -114,7 +257,7 @@ def find_product(
         result = agent.invoke(
             {"messages": [{"role": "user", "content": user}]}
             )
-        print(result["messages"][-1].content)
+        print(result["messages"][-1].content_block)
         print("*"*40)
         
     except Exception as e:
@@ -126,9 +269,95 @@ def find_product(
         
     
     return "Find Page"  
+
+
+
+# Delete Product
+@tool("delete_product", description="Delete Product", args_schema=delete_product_schema)
+def delete_product_tool(p_name: str)->str:
+    """ Find a product with name and deleted that. """
+    try:
+        delete_product_sql = "DELETE FROM products WHERE p_name = %s"
+        mycursor.execute(delete_product_sql, (p_name,))
+        mydb.commit()
+        return "Product Deleted!"
+    except Exception as e:   
+        mydb.rollback()
+        print(f"Your request didn't work! ({e})")
+    except mysql.connector.Error as e:
+        mydb.rollback()
+        print(f"Database error!({e})")
+
+
+# Edite Product
+@tool("edite_product", description="Edite Product", args_schema=edite_product_schema)
+def edite_product_tool(
+    product_name: str,
+    new_product_name: str | None,
+    cat_name: str | None,
+    sub_name: str | None,
+    p_price: int | None,
+    p_code: str | None,
+    p_description: str | None,
+    number_of_product: int | None,
+    ):
+    """ Find product with product name. """
+    try:
+        update_fields = {
+        "p_name": new_product_name,
+        "cat_name": cat_name,
+        "sub_name": sub_name,
+        "p_price": p_price,
+        "p_code": p_code,
+        "p_description": p_description,
+        "number_of_product": number_of_product
+        }
+    
+        update_data = {
+            key: value
+            for key, value in update_fields.items()
+            if value is not None
+        }
+    
+        set_clause = ", ".join(
+            f"{column} = %s" for column in update_data
+        )
+    
+        edite_sql = f""" UPDATE products SET {set_clause} WHERE p_name = %s """
+        val = tuple(update_data.values()) + (product_name,)
+        mycursor.execute(edite_sql, val)
+        return "Updated!"
+    except Exception as e:
+        mydb.rollback()
+        print(f"Your request didn't work! ({e})")
+    except mysql.connector.Error as e:
+        mydb.rollback()
+        print(f"Database error!({e})")
+        
+    return "Update Page!"
+    
+    
+     
+
+# Find Invoice
+@tool("find_invoice", description="Find Invoice", args_schema=find_invoice_schema)
+def find_invoice_tool(phone_number: str, user_name: str)->str:
+    """ Find Invoices with phone number users. """
+    try:
+        find_invoice_sql = "SELECT user_name, phone_number, p_name, p_price, p_code, number_of_product_user, status, total_price FROM invoice WHERE phone_number = %s AND user_name = %s"
+        mycursor.execute(find_invoice_sql, (phone_number, user_name,))
+        find_invoice_result =  mycursor.fetchall()
+        for i in find_invoice_result:
+            print("user name:", i[0], "Phone number:", i[1], "product name:", i[2], "price:", i[3], "product code:", i[4], "number of product:", i[5], "status:", i[6], "total price:", i[7])
+    except Exception as e:
+        mydb.rollback()
+        print(f"Your request didn't work! ({e})")   
+    except mysql.connector.Error as e:
+        mydb.rollback()
+        print(f"Database error!({e})")
+    
    
-   
- 
+# create Invoice
 @tool("create_invoce", description="""Create an invoice: add N units of a product to the user's invoice.
     Use when the user says things like 'add 2 of X to my invoice' or 'I want to buy X'.
     This is the ONLY tool that actually saves an invoice to the database.""", args_schema=invoce_schema)
@@ -336,13 +565,14 @@ def create_invoce(
 
 agent = create_agent(
     model=model,
-    tools=[create_product, show_products, find_product, create_invoce],
+    tools=[create_product, show_products, find_product, create_invoce, delete_product_tool, find_invoice_tool, edite_product_tool],
     system_prompt="""You are a store assistant.
-    When the user asks to add/buy/order a product, call create_invoice immediately
-    with the name exactly as the user typed it. Do NOT ask for confirmation of the name,
-    price, or code. The tool looks them up itself.
+    When the user asks to add/buy/order a product, call create_invoice immediately with the name exactly as the user typed it. Do NOT ask for confirmation of the name, price, or code. The tool looks them up itself.
     If the tool returns 'Product not found!', only then ask the user to check the name.
-    Report the tool's real result to the user."""
+    Report the tool's real result to the user.
+    When the user wants to edit or update a product, they only need to provide the product name and the specific information they want to change. Do NOT require them to provide all product details.
+    Only update the fields explicitly mentioned by the user, and leave all other fields unchanged. If the user only provides a product name without specifying any changes,
+    ask what information they want to update."""
 )
 
 
